@@ -48,6 +48,8 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- Orchid.Core가 전이 참조하는 이전 버전 대신 토큰 공급자가 있는 버전을 쓴다 -->
+    <PackageReference Include="Orchid.Clipboard.Client" />
     <PackageReference Include="Orchid.Core" />
     <PackageReference Include="Microsoft.AspNetCore.SignalR.Client" />
     <PackageReference Include="SQLitePCLRaw.bundle_green" />

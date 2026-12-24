@@ -23,6 +23,7 @@ public static partial class MauiAppBuilderExtensions
 
         IdentityOptions configuredOptions = LoadEmbeddedIdentityOptions();
         builder.Services.AddSingleton<IOptions<IdentityOptions>>(Options.Create(configuredOptions));
+        builder.Services.AddSingleton<IOrchidTokenStore, SecureStorageTokenStore>();
         builder.Services.AddSingleton<IOrchidDesktopAuthService, OrchidDesktopAuthService>();
         builder.Services.TryAddSingleton<IResourceOwnerAuth, OrchidDesktopResourceOwnerAuth>();
         builder.Services.TryAddScoped<OrchidLoginOutcomeHandler>();

@@ -21,11 +21,16 @@ public sealed class DesktopAuthenticationAndAppBarContractTest
     public async Task SignInAndSignOutShouldTransitionAuthenticationStateAndProfile()
     {
         // Given
-        OrchidDesktopAuthService authService = new();
+        OrchidDesktopAuthService authService = CreateAuthService(
+            responseFactory: () => CreateTokenResponse("Test User", "user@example.com"),
+            browserLauncher: _ => null);
         authService.IsAuthenticated.Should().BeFalse();
 
         // When
-        await authService.SignInWithProviderAsync("google");
+        Task signInTask = authService.SignInInteractiveAsync("google");
+        await Task.Delay(100);
+        _ = await SendLoopbackHttpGetAsync(43717, "/callback?code=test-auth-code");
+        await signInTask.WaitAsync(TimeSpan.FromSeconds(5));
 
         // Then
         // ✅ 로그인 후 인증 상태와 사용자 프로필이 설정되고 로그아웃 시 초기화된다
@@ -73,25 +78,23 @@ public sealed class DesktopAuthenticationAndAppBarContractTest
         string microsoftUrl = authService.BuildAuthorizationUrl("microsoft").AbsoluteUri;
 
         // Then
-        // ✅ Google과 Kakao는 garden-staging realm의 peony-mobile 클라이언트와 고정 43717 포트(/callback 후행 슬래시 없음)를 사용한다
+        // ✅ Google과 Kakao는 garden-staging realm의 orchid-desktop 클라이언트와 고정 43717 포트(/callback 후행 슬래시 없음)를 사용한다
         googleUrl.Should().Contain("/realms/garden-staging/protocol/openid-connect/auth");
-        googleUrl.Should().Contain("client_id=peony-mobile");
+        googleUrl.Should().Contain("client_id=orchid-desktop");
         googleUrl.Should().Contain("kc_idp_hint=google");
         googleUrl.Should().Contain("redirect_uri=http%3A%2F%2F127.0.0.1%3A43717%2Fcallback");
         googleUrl.Should().NotContain("redirect_uri=http%3A%2F%2F127.0.0.1%3A43717%2Fcallback%2F");
 
         kakaoUrl.Should().Contain("/realms/garden-staging/protocol/openid-connect/auth");
-        kakaoUrl.Should().Contain("client_id=peony-mobile");
+        kakaoUrl.Should().Contain("client_id=orchid-desktop");
         kakaoUrl.Should().Contain("kc_idp_hint=kakao");
         kakaoUrl.Should().Contain("redirect_uri=http%3A%2F%2F127.0.0.1%3A43717%2Fcallback");
 
-        // ✅ Microsoft는 botanicsoft realm의 grafana-provisioner 클라이언트와 고정 8251 포트(/callback 후행 슬래시 없음)를 사용한다
-        microsoftUrl.Should().Contain("/realms/botanicsoft/protocol/openid-connect/auth");
-        microsoftUrl.Should().Contain("client_id=grafana-provisioner");
-        microsoftUrl.Should().Contain("scope=openid");
+        // ✅ Microsoft도 같은 realm·클라이언트·리다이렉트를 쓰고 identity provider hint만 다르다
+        microsoftUrl.Should().Contain("/realms/garden-staging/protocol/openid-connect/auth");
+        microsoftUrl.Should().Contain("client_id=orchid-desktop");
         microsoftUrl.Should().Contain("kc_idp_hint=microsoft");
-        microsoftUrl.Should().Contain("redirect_uri=http%3A%2F%2F127.0.0.1%3A8251%2Fcallback");
-        microsoftUrl.Should().NotContain("redirect_uri=http%3A%2F%2F127.0.0.1%3A8251%2Fcallback%2F");
+        microsoftUrl.Should().Contain("redirect_uri=http%3A%2F%2F127.0.0.1%3A43717%2Fcallback");
 
         // ✅ Peony.Mobile 규약에 따라 appsettings.Staging.json 및 ConfigureIdentity()로 IdentityOptions가 구성된다
         string repoRoot = FindRepositoryRoot();
@@ -101,7 +104,7 @@ public sealed class DesktopAuthenticationAndAppBarContractTest
         stagingSettings.Should().Contain("\"Identity\"");
         stagingSettings.Should().Contain("\"BaseAddress\": \"https://stag.botanicsoft.com/keycloak\"");
         stagingSettings.Should().Contain("\"Realm\": \"garden-staging\"");
-        stagingSettings.Should().Contain("\"ClientId\": \"peony-mobile\"");
+        stagingSettings.Should().Contain("\"ClientId\": \"orchid-desktop\"");
         stagingSettings.Should().Contain("\"RedirectUrl\": \"http://127.0.0.1:43717/callback\"");
         stagingSettings.Should().Contain("\"ValidAudience\": \"peony-api-gateway\"");
         mauiProgram.Should().Contain("builder.ConfigureIdentity();");
@@ -183,7 +186,7 @@ public sealed class DesktopAuthenticationAndAppBarContractTest
         string token = $"header.{payload}.signature";
         return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
         {
-            Content = new StringContent(JsonSerializer.Serialize(new { id_token = token }))
+            Content = new StringContent(JsonSerializer.Serialize(new { access_token = token, id_token = token }))
         };
     }
 
@@ -331,8 +334,8 @@ public sealed class DesktopAuthenticationAndAppBarContractTest
         string props = File.ReadAllText(Path.Combine(repoRoot, "Directory.Packages.props"));
 
         // When & Then
-        // ✅ NU1903 취약점이 해결된 SignalR 10.0.15 및 SQLitePCLRaw 2.1.14 버전이 고정된다
-        props.Should().Contain("\"Microsoft.AspNetCore.SignalR.Client\" Version=\"10.0.15\"");
+        // ✅ NU1903 취약점이 해결된 SignalR 10.0.16 및 SQLitePCLRaw 2.1.14 버전이 고정된다
+        props.Should().Contain("\"Microsoft.AspNetCore.SignalR.Client\" Version=\"10.0.16\"");
         props.Should().Contain("\"SQLitePCLRaw.bundle_green\" Version=\"2.1.11\"");
         props.Should().Contain("\"SQLitePCLRaw.lib.e_sqlite3\" Version=\"2.1.14\"");
     }

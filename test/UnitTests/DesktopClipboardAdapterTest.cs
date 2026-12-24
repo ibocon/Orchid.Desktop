@@ -254,6 +254,12 @@ public sealed class DesktopClipboardAdapterTest
     {
         public event Func<EncryptedPayload, Task>? PayloadReceived;
 
+        public event Func<Exception?, Task>? Closed
+        {
+            add { }
+            remove { }
+        }
+
         public Task ConnectAsync(string pairingId, CancellationToken cancellationToken = default)
         {
             return Task.CompletedTask;

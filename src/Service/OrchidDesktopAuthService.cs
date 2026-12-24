@@ -13,20 +13,18 @@ namespace Orchid.Desktop.Service;
 /// <summary>
 /// Oxy.Desktop 및 Peony.Mobile의 Garden.Maui 인증 구성을 참고하여 데스크톱 Keycloak OIDC 루프백 로그인 상태를 관리하는 서비스입니다.
 /// </summary>
-public sealed partial class OrchidDesktopAuthService : IOrchidDesktopAuthService
+public sealed partial class OrchidDesktopAuthService : IOrchidDesktopAuthService, IDisposable
 {
     private const string DefaultKeycloakBaseAddress = "https://stag.botanicsoft.com/keycloak";
     private const string DefaultRealm = "garden-staging";
     private const string DefaultAuthorityUrl = "https://stag.botanicsoft.com/keycloak/realms/garden-staging";
-    private const string BotanicSoftAuthorityUrl = "https://stag.botanicsoft.com/keycloak/realms/botanicsoft";
-    private const string DefaultClientId = "peony-mobile";
+    private const string DefaultClientId = "orchid-desktop";
     private const string DefaultValidAudience = "peony-api-gateway";
-    private const string BotanicSoftLoopbackClientId = "grafana-provisioner";
     private const string DefaultScope = "openid profile email";
-    private const string BotanicSoftScope = "openid";
     private const int GardenStagingLoopbackPort = 43717;
-    private const int BotanicSoftLoopbackPort = 8251;
     private const string CallbackPath = "/callback";
+    private const int DefaultTokenLifetimeSeconds = 60;
+    private static readonly TimeSpan TokenRefreshMargin = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan SignInTimeout = TimeSpan.FromMinutes(3);
     private static readonly TimeSpan WindowMonitorPollInterval = TimeSpan.FromMilliseconds(250);
     private static readonly TimeSpan WindowReactivationGraceDelay = TimeSpan.FromSeconds(1.2);
@@ -34,25 +32,31 @@ public sealed partial class OrchidDesktopAuthService : IOrchidDesktopAuthService
     private readonly IdentityOptions _identityOptions;
     private readonly Func<Uri, Process?> _browserLauncher;
     private readonly Func<HttpClient> _httpClientFactory;
+    private readonly IOrchidTokenStore? _tokenStore;
+    private readonly TimeProvider _timeProvider;
+    private readonly SemaphoreSlim _sessionGate = new(1, 1);
     private readonly Lock _activeSignInLock = new();
     private CancellationTokenSource? _activeSignInCts;
     private TcpListener? _activeListener;
+    private OrchidTokenSession? _session;
+    private bool _isStoredSessionLoaded;
 
     /// <summary>
     /// 기본 <see cref="IdentityOptions"/>와 시스템 브라우저 실행기를 사용하여 <see cref="OrchidDesktopAuthService"/>를 초기화합니다.
     /// </summary>
     public OrchidDesktopAuthService()
-        : this(null, null)
+        : this(null, null, null)
     {
     }
 
     /// <summary>
-    /// DI 컨테이너에서 주입된 <see cref="IOptions{IdentityOptions}"/>를 사용하여 <see cref="OrchidDesktopAuthService"/>를 초기화합니다.
+    /// DI 컨테이너에서 주입된 <see cref="IOptions{IdentityOptions}"/>와 토큰 저장소를 사용하여 <see cref="OrchidDesktopAuthService"/>를 초기화합니다.
     /// </summary>
     /// <param name="identityOptions">Peony.Mobile 및 Garden.Share 규약의 Identity 설정 옵션</param>
+    /// <param name="tokenStore">로그인으로 받은 토큰을 보관하는 저장소</param>
     [Microsoft.Extensions.DependencyInjection.ActivatorUtilitiesConstructor]
-    public OrchidDesktopAuthService(IOptions<IdentityOptions> identityOptions)
-        : this(identityOptions, null)
+    public OrchidDesktopAuthService(IOptions<IdentityOptions> identityOptions, IOrchidTokenStore tokenStore)
+        : this(identityOptions, null, null, tokenStore)
     {
     }
 
@@ -61,30 +65,22 @@ public sealed partial class OrchidDesktopAuthService : IOrchidDesktopAuthService
     /// </summary>
     /// <param name="browserLauncher">인가 URI를 받아 시스템 브라우저를 여는 실행기 (null이면 기본 실행기 사용)</param>
     public OrchidDesktopAuthService(Func<Uri, Process?>? browserLauncher)
-        : this(null, browserLauncher)
-    {
-    }
-
-    /// <summary>
-    /// 지정한 <see cref="IOptions{IdentityOptions}"/>와 브라우저 실행기로 <see cref="OrchidDesktopAuthService"/>를 초기화합니다.
-    /// </summary>
-    /// <param name="identityOptions">Peony.Mobile 및 Garden.Share 규약의 Identity 설정 옵션</param>
-    /// <param name="browserLauncher">인가 URI를 받아 시스템 브라우저를 여는 실행기 (null이면 기본 실행기 사용)</param>
-    public OrchidDesktopAuthService(
-        IOptions<IdentityOptions>? identityOptions,
-        Func<Uri, Process?>? browserLauncher = null)
-        : this(identityOptions, browserLauncher, null)
+        : this(null, browserLauncher, null)
     {
     }
 
     internal OrchidDesktopAuthService(
         IOptions<IdentityOptions>? identityOptions,
         Func<Uri, Process?>? browserLauncher,
-        Func<HttpClient>? httpClientFactory)
+        Func<HttpClient>? httpClientFactory,
+        IOrchidTokenStore? tokenStore = null,
+        TimeProvider? timeProvider = null)
     {
         _identityOptions = identityOptions?.Value ?? CreateDefaultIdentityOptions();
         _browserLauncher = browserLauncher ?? OpenSystemBrowser;
         _httpClientFactory = httpClientFactory ?? CreateHttpClient;
+        _tokenStore = tokenStore;
+        _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
     /// <inheritdoc />
@@ -142,26 +138,6 @@ public sealed partial class OrchidDesktopAuthService : IOrchidDesktopAuthService
     }
 
     /// <inheritdoc />
-    public Task SignInWithProviderAsync(string provider, CancellationToken cancellationToken = default)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(provider);
-        cancellationToken.ThrowIfCancellationRequested();
-
-        string normalizedProvider = provider.Trim().ToLowerInvariant();
-        CurrentUserName = normalizedProvider switch
-        {
-            IdentityProvider.Google => "BotanicSoft Google User",
-            "kakao" => "BotanicSoft Kakao User",
-            IdentityProvider.Microsoft => "BotanicSoft Microsoft User",
-            _ => $"BotanicSoft {normalizedProvider} User"
-        };
-        CurrentUserEmail = $"{normalizedProvider}@botanicsoft.com";
-        IsAuthenticated = true;
-
-        return Task.CompletedTask;
-    }
-
-    /// <inheritdoc />
     public async Task SignInInteractiveAsync(string provider, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(provider);
@@ -169,7 +145,7 @@ public sealed partial class OrchidDesktopAuthService : IOrchidDesktopAuthService
 
         CancelSignIn();
 
-        OidcProviderEndpoint endpoint = ResolveProviderEndpoint(provider);
+        OidcEndpoint endpoint = ResolveEndpoint();
         string redirectUri = endpoint.RedirectUri;
         (string codeVerifier, string codeChallenge) = CreatePkcePair();
         Uri authorizeUri = BuildAuthorizationUrl(provider, redirectUri, codeChallenge);
@@ -233,7 +209,7 @@ public sealed partial class OrchidDesktopAuthService : IOrchidDesktopAuthService
                 return;
             }
 
-            await ExchangeCodeOrFallbackAsync(
+            await ExchangeCodeAsync(
                     endpoint,
                     callbackResult.Code,
                     redirectUri,
@@ -263,11 +239,55 @@ public sealed partial class OrchidDesktopAuthService : IOrchidDesktopAuthService
     }
 
     /// <inheritdoc />
-    public Task SignOutAsync(CancellationToken cancellationToken = default)
+    public async Task<string?> GetAccessTokenAsync(CancellationToken cancellationToken = default)
     {
-        cancellationToken.ThrowIfCancellationRequested();
-        ClearAuthentication();
-        return Task.CompletedTask;
+        await _sessionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (!_isStoredSessionLoaded)
+            {
+                _isStoredSessionLoaded = true;
+                _session ??= _tokenStore is null ? null : await _tokenStore.LoadAsync().ConfigureAwait(false);
+            }
+
+            if (_session is null)
+            {
+                return null;
+            }
+
+            if (_session.ExpiresAt - TokenRefreshMargin > _timeProvider.GetUtcNow())
+            {
+                ApplySession(_session);
+                return _session.AccessToken;
+            }
+
+            return await RefreshSessionAsync(_session, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _sessionGate.Release();
+        }
+    }
+
+    /// <inheritdoc />
+    public async Task SignOutAsync(CancellationToken cancellationToken = default)
+    {
+        // 진행 중인 갱신이 로그아웃 뒤에 세션을 되살리지 않도록 같은 게이트에서 지운다.
+        await _sessionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            ClearSession();
+        }
+        finally
+        {
+            _sessionGate.Release();
+        }
+    }
+
+    /// <inheritdoc />
+    public void Dispose()
+    {
+        _sessionGate.Dispose();
     }
 
     /// <inheritdoc />
@@ -278,13 +298,13 @@ public sealed partial class OrchidDesktopAuthService : IOrchidDesktopAuthService
     }
 
     /// <summary>
-    /// 공급자별로 Keycloak에 등록된 고정 루프백 리다이렉트 URI를 사용하여 인가 URL을 생성합니다.
+    /// Keycloak에 등록된 고정 루프백 리다이렉트 URI를 사용하여 인가 URL을 생성합니다.
     /// </summary>
     /// <param name="provider">로그인 공급자 식별자 (google, kakao, microsoft)</param>
     /// <returns>Keycloak OIDC 인가 엔드포인트 URI</returns>
     public Uri BuildAuthorizationUrl(string provider)
     {
-        OidcProviderEndpoint endpoint = ResolveProviderEndpoint(provider);
+        OidcEndpoint endpoint = ResolveEndpoint();
         return BuildAuthorizationUrl(provider, endpoint.RedirectUri);
     }
 
@@ -300,20 +320,8 @@ public sealed partial class OrchidDesktopAuthService : IOrchidDesktopAuthService
         return $"{baseUrl}/realms/{realm}";
     }
 
-    private OidcProviderEndpoint ResolveProviderEndpoint(string provider)
+    private OidcEndpoint ResolveEndpoint()
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(provider);
-        string normalizedProvider = provider.Trim().ToLowerInvariant();
-        if (string.Equals(normalizedProvider, IdentityProvider.Microsoft, StringComparison.Ordinal))
-        {
-            return new OidcProviderEndpoint(
-                BotanicSoftAuthorityUrl,
-                BotanicSoftLoopbackClientId,
-                BotanicSoftScope,
-                BotanicSoftLoopbackPort,
-                $"http://127.0.0.1:{BotanicSoftLoopbackPort}{CallbackPath}");
-        }
-
         string authorityUrl = ResolveDefaultAuthorityUrl(_identityOptions);
         string clientId = string.IsNullOrWhiteSpace(_identityOptions.ClientId)
             ? DefaultClientId
@@ -328,7 +336,7 @@ public sealed partial class OrchidDesktopAuthService : IOrchidDesktopAuthService
             : configuredRedirect.AbsolutePath.TrimEnd('/');
         string redirectUri = $"{configuredRedirect.Scheme}://{configuredRedirect.Host}:{loopbackPort}{callbackPath}";
 
-        return new OidcProviderEndpoint(
+        return new OidcEndpoint(
             authorityUrl,
             clientId,
             DefaultScope,
@@ -587,7 +595,7 @@ public sealed partial class OrchidDesktopAuthService : IOrchidDesktopAuthService
         ArgumentException.ThrowIfNullOrWhiteSpace(provider);
         ArgumentException.ThrowIfNullOrWhiteSpace(redirectUri);
 
-        OidcProviderEndpoint endpoint = ResolveProviderEndpoint(provider);
+        OidcEndpoint endpoint = ResolveEndpoint();
         string escapedRedirect = Uri.EscapeDataString(redirectUri);
         string escapedProvider = Uri.EscapeDataString(provider.Trim().ToLowerInvariant());
         string escapedChallenge = Uri.EscapeDataString(codeChallenge);
@@ -596,8 +604,8 @@ public sealed partial class OrchidDesktopAuthService : IOrchidDesktopAuthService
             $"{endpoint.AuthorityUrl}/protocol/openid-connect/auth?client_id={endpoint.ClientId}&response_type=code&scope={escapedScope}&kc_idp_hint={escapedProvider}&code_challenge={escapedChallenge}&code_challenge_method=S256&redirect_uri={escapedRedirect}");
     }
 
-    private async Task ExchangeCodeOrFallbackAsync(
-        OidcProviderEndpoint endpoint,
+    private async Task ExchangeCodeAsync(
+        OidcEndpoint endpoint,
         string code,
         string redirectUri,
         string codeVerifier,
@@ -617,26 +625,141 @@ public sealed partial class OrchidDesktopAuthService : IOrchidDesktopAuthService
             using HttpResponseMessage response = await httpClient
                 .PostAsync(new Uri($"{endpoint.AuthorityUrl}/protocol/openid-connect/token"), form, cancellationToken)
                 .ConfigureAwait(false);
-            if (response.IsSuccessStatusCode)
-            {
-                string json = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-                using JsonDocument doc = JsonDocument.Parse(json);
-                if (TryExtractProfileFromTokenResponse(doc.RootElement, out string? name, out string? email))
-                {
-                    CurrentUserName = name!;
-                    CurrentUserEmail = email ?? string.Empty;
-                    IsAuthenticated = true;
-                    return;
-                }
-            }
+            OrchidTokenSession? session = response.IsSuccessStatusCode
+                ? ParseTokenResponse(await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false), null)
+                : null;
+            await ReplaceSessionAsync(session, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception exception) when (exception is HttpRequestException or JsonException or FormatException)
         {
-            ClearAuthentication();
-            return;
+            await ReplaceSessionAsync(null, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private async Task<string?> RefreshSessionAsync(OrchidTokenSession session, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(session.RefreshToken))
+        {
+            ClearSession();
+            return null;
         }
 
-        ClearAuthentication();
+        try
+        {
+            OidcEndpoint endpoint = ResolveEndpoint();
+            using HttpClient httpClient = _httpClientFactory();
+            using FormUrlEncodedContent form = new(new Dictionary<string, string>
+            {
+                ["grant_type"] = "refresh_token",
+                ["client_id"] = endpoint.ClientId,
+                ["refresh_token"] = session.RefreshToken
+            });
+            using HttpResponseMessage response = await httpClient
+                .PostAsync(new Uri($"{endpoint.AuthorityUrl}/protocol/openid-connect/token"), form, cancellationToken)
+                .ConfigureAwait(false);
+            if (response.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.Unauthorized)
+            {
+                // 리프레시 토큰이 만료되거나 폐기되었다. 다시 로그인해야 한다.
+                ClearSession();
+                return null;
+            }
+
+            if (!response.IsSuccessStatusCode)
+            {
+                return null;
+            }
+
+            string json = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            if (ParseTokenResponse(json, session) is not { } refreshed)
+            {
+                return null;
+            }
+
+            await SetSessionAsync(refreshed).ConfigureAwait(false);
+            return refreshed.AccessToken;
+        }
+        catch (Exception exception) when (
+            exception is HttpRequestException or JsonException or FormatException ||
+            (exception is OperationCanceledException && !cancellationToken.IsCancellationRequested))
+        {
+            // 일시적인 네트워크 실패면 세션을 남겨 다음 호출에서 다시 갱신한다.
+            return null;
+        }
+    }
+
+    private OrchidTokenSession? ParseTokenResponse(string json, OrchidTokenSession? previous)
+    {
+        using JsonDocument document = JsonDocument.Parse(json);
+        JsonElement root = document.RootElement;
+        string? accessToken = root.TryGetProperty("access_token", out JsonElement accessTokenElement)
+            ? accessTokenElement.GetString()
+            : null;
+        if (string.IsNullOrWhiteSpace(accessToken))
+        {
+            return null;
+        }
+
+        if (!TryExtractProfileFromTokenResponse(root, out string? name, out string? email))
+        {
+            if (previous is null)
+            {
+                return null;
+            }
+
+            name = previous.UserName;
+            email = previous.UserEmail;
+        }
+
+        string? refreshToken = root.TryGetProperty("refresh_token", out JsonElement refreshTokenElement)
+            ? refreshTokenElement.GetString()
+            : previous?.RefreshToken;
+        int lifetimeSeconds = root.TryGetProperty("expires_in", out JsonElement expiresInElement) &&
+                              expiresInElement.TryGetInt32(out int expiresIn)
+            ? expiresIn
+            : DefaultTokenLifetimeSeconds;
+        return new OrchidTokenSession(
+            accessToken,
+            refreshToken,
+            _timeProvider.GetUtcNow().AddSeconds(lifetimeSeconds),
+            name!,
+            email ?? string.Empty);
+    }
+
+    private async Task ReplaceSessionAsync(OrchidTokenSession? session, CancellationToken cancellationToken)
+    {
+        await _sessionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (session is null)
+            {
+                ClearSession();
+                return;
+            }
+
+            await SetSessionAsync(session).ConfigureAwait(false);
+        }
+        finally
+        {
+            _sessionGate.Release();
+        }
+    }
+
+    private async Task SetSessionAsync(OrchidTokenSession session)
+    {
+        _isStoredSessionLoaded = true;
+        _session = session;
+        ApplySession(session);
+        if (_tokenStore is not null)
+        {
+            await _tokenStore.SaveAsync(session).ConfigureAwait(false);
+        }
+    }
+
+    private void ApplySession(OrchidTokenSession session)
+    {
+        CurrentUserName = session.UserName;
+        CurrentUserEmail = session.UserEmail;
+        IsAuthenticated = true;
     }
 
     private static HttpClient CreateHttpClient()
@@ -644,8 +767,11 @@ public sealed partial class OrchidDesktopAuthService : IOrchidDesktopAuthService
         return new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
     }
 
-    private void ClearAuthentication()
+    private void ClearSession()
     {
+        _isStoredSessionLoaded = true;
+        _session = null;
+        _tokenStore?.Clear();
         IsAuthenticated = false;
         CurrentUserName = string.Empty;
         CurrentUserEmail = string.Empty;
@@ -724,7 +850,7 @@ public sealed partial class OrchidDesktopAuthService : IOrchidDesktopAuthService
             .Replace('/', '_');
     }
 
-    private sealed record OidcProviderEndpoint(
+    private sealed record OidcEndpoint(
         string AuthorityUrl,
         string ClientId,
         string Scope,
