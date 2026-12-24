@@ -76,6 +76,8 @@
 
     protected override async Task OnInitializedAsync()
     {
+        // 보관한 로그인이 있으면 복원한다. 복원하지 못하면 로그인 화면이 남는다.
+        await AuthService.GetAccessTokenAsync();
         await RefreshClipboardItemsAsync();
     }
 

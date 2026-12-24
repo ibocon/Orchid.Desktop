@@ -61,7 +61,10 @@ public static class MauiProgram
         string relayUrl = typeof(MauiProgram).Assembly
             .GetCustomAttributes<AssemblyMetadataAttribute>()
             .Single(attribute => attribute.Key == "OrchidRelayUrl").Value!;
-        builder.Services.AddSingleton(new RelayOptions(new Uri(new Uri(relayUrl.TrimEnd('/') + "/"), "hubs/clipboard")));
+        Uri hubUri = new(new Uri(relayUrl.TrimEnd('/') + "/"), "hubs/clipboard");
+        builder.Services.AddSingleton(sp => new RelayOptions(
+            hubUri,
+            () => sp.GetRequiredService<IOrchidDesktopAuthService>().GetAccessTokenAsync()));
         builder.Services.AddSingleton<IClipboardRelayClient, SignalRClipboardRelayClient>();
 #if WINDOWS
         builder.Services.AddSingleton<IClipboardChangeSource, Orchid.Desktop.Platforms.Windows.WindowsClipboardChangeSource>();
